@@ -11,6 +11,8 @@ from starlette.middleware.cors import CORSMiddleware
 from typing import Optional
 
 from admin_routes import admin_router, normalize_seo
+from agent import agent_router, cron_router
+from agent_extras import track_router
 from analytics import client_ip, is_bot, track_beat, track_pageview
 from authlib import (
     get_current_user,
@@ -36,6 +38,8 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
 )
 logger = logging.getLogger(__name__)
+# httpx logs full request URLs, which would put the Telegram bot token into the log file.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # CORS: explicit frontend origins (wildcard is incompatible with credentials)
 _origins = [o.strip() for o in os.environ.get('CORS_ORIGINS', '').split(',') if o.strip() and o.strip() != '*']
@@ -352,6 +356,9 @@ async def refresh(request: Request, response: Response):
 
 app.include_router(api_router)
 app.include_router(admin_router)
+app.include_router(agent_router)
+app.include_router(cron_router)
+app.include_router(track_router)
 
 
 @app.on_event("startup")
@@ -362,6 +369,14 @@ async def startup():
     await db.security_events.create_index("created_at")
     await db.analytics_sessions.create_index("id", unique=True)
     await db.analytics_sessions.create_index("last_seen")
+    await db.agent_cron_runs.create_index("run_id", unique=True)
+    await db.call_clicks.create_index("at")
+    await db.agent_messages.create_index([("session_id", 1), ("at", 1)])
+    # A report cut off by a restart would otherwise stay "running" forever and block new ones.
+    await db.agent_reports.update_many(
+        {"status": "running"},
+        {"$set": {"status": "failed", "error": "Прервано перезапуском сервера — сформируйте отчёт ещё раз"}},
+    )
     await seed_admin(db)
     await ensure_seed(db)
     await ensure_posts_seed(db)

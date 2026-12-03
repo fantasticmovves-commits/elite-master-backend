@@ -470,7 +470,7 @@ async def analytics_visitor_detail(sid: str):
     return doc
 
 
-VALID_TILE_KEYS = {"leads", "analytics", "pages", "blog", "media", "security", "settings"}
+VALID_TILE_KEYS = {"leads", "analytics", "pages", "blog", "media", "security", "settings", "agent"}
 
 
 class TileOrderModel(BaseModel):
