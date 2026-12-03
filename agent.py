@@ -11,9 +11,9 @@ from html import escape
 from typing import List, Optional
 
 import bleach
-from emergentintegrations.llm.chat import LlmChat, StreamDone, TextDelta, ToolCallStart, UserMessage
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from litellm import acompletion
 from markdown_it import MarkdownIt
 from pydantic import BaseModel, Field
 from pymongo import ReturnDocument
@@ -27,7 +27,7 @@ from emailer import send_email
 logger = logging.getLogger(__name__)
 
 AGENT_VERSION = "1.2"
-MODEL = ("anthropic", "claude-sonnet-5-5")
+MODEL = "anthropic/claude-sonnet-5-5"
 MAX_TOOL_ROUNDS = 8
 TOOL_RESULT_LIMIT = 14000
 
@@ -270,14 +270,45 @@ def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-def _new_chat(session_id: str, system: str, history: List[dict]) -> LlmChat:
-    initial = [{"role": "system", "content": system}] + history
-    return LlmChat(
-        api_key=os.environ["EMERGENT_LLM_KEY"],
-        session_id=session_id,
-        system_message=system,
-        initial_messages=initial,
-    ).with_model(*MODEL).with_tools(LLM_TOOLS)
+LLM_ERROR_TEXT = "Не удалось получить ответ модели. Попробуйте ещё раз. Если ошибка повторяется — проверьте ключ ANTHROPIC_API_KEY и баланс в аккаунте Anthropic."
+
+
+async def llm_stream(messages: List[dict], llm_tools: Optional[List[dict]] = None):
+    """Call Claude directly (litellm + ANTHROPIC_API_KEY).
+
+    Yields ("text", str) and ("tool", name) while streaming, then ("done", assistant_message, tool_calls).
+    """
+    kwargs = {"tools": llm_tools, "tool_choice": "auto"} if llm_tools else {}
+    response = await acompletion(
+        model=MODEL,
+        api_key=os.environ["ANTHROPIC_API_KEY"],
+        messages=messages,
+        max_tokens=8000,
+        stream=True,
+        **kwargs,
+    )
+    text, calls = [], {}
+    async for chunk in response:
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta
+        if delta.content:
+            text.append(delta.content)
+            yield ("text", delta.content)
+        for tc in delta.tool_calls or []:
+            call = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+            if tc.id:
+                call["id"] = tc.id
+            if tc.function and tc.function.name:
+                call["name"] = tc.function.name
+                yield ("tool", tc.function.name)
+            if tc.function and tc.function.arguments:
+                call["arguments"] += tc.function.arguments
+    tool_calls = [calls[i] for i in sorted(calls)]
+    assistant = {"role": "assistant", "content": "".join(text) or None}
+    if tool_calls:
+        assistant["tool_calls"] = [{"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}} for c in tool_calls]
+    yield ("done", assistant, tool_calls)
 
 
 # ---------------------------------------------------------------- chat
@@ -319,43 +350,48 @@ async def _chat_events(session_id: str, text: str):
         if pending else "\nПланов, ожидающих подтверждения, нет."
     )
     system = SYSTEM_PROMPT.format(today=datetime.now(timezone.utc).strftime("%d.%m.%Y"), plan_state=plan_state)
-    chat = _new_chat(session_id, system, history)
+    working = [{"role": "system", "content": system}, *history, {"role": "user", "content": text}]
 
     parts, plan_id = [], ""
-    message: Optional[UserMessage] = UserMessage(text=text)
     try:
         for _ in range(MAX_TOOL_ROUNDS):
-            done = None
+            assistant, tool_calls = None, []
             turn = []
-            async for ev in chat.stream_message(message):
-                if isinstance(ev, TextDelta):
+            async for ev in llm_stream(working, LLM_TOOLS):
+                if ev[0] == "text":
                     if not turn and parts:
                         yield _sse({"type": "delta", "text": "\n\n"})
-                    turn.append(ev.content)
-                    yield _sse({"type": "delta", "text": ev.content})
-                elif isinstance(ev, ToolCallStart):
-                    yield _sse({"type": "status", "text": TOOL_LABELS.get(ev.name, ev.name)})
-                elif isinstance(ev, StreamDone):
-                    done = ev
+                    turn.append(ev[1])
+                    yield _sse({"type": "delta", "text": ev[1]})
+                elif ev[0] == "tool":
+                    yield _sse({"type": "status", "text": TOOL_LABELS.get(ev[1], ev[1])})
+                else:
+                    assistant, tool_calls = ev[1], ev[2]
             if turn:
                 parts.append("".join(turn))
-            message = None
-            if not done or not done.tool_calls:
+            if not tool_calls:
                 break
-            for tc in done.tool_calls:
-                if tc.name == "propose_plan":
-                    plan, result = await _store_plan(session_id, tc.arguments)
+            working.append(assistant)
+            for tc in tool_calls:
+                try:
+                    args = json.loads(tc["arguments"] or "{}")
+                except ValueError:
+                    args = None
+                if not isinstance(args, dict):
+                    result = {"error": "Аргументы инструмента не являются корректным JSON-объектом"}
+                elif tc["name"] == "propose_plan":
+                    plan, result = await _store_plan(session_id, args)
                     if plan:
                         plan_id = plan["id"]
                         yield _sse({"type": "plan", "plan": plan})
                 else:
-                    result = await _run_read_tool(tc.name, tc.arguments)
-                    target = tc.arguments.get("slug") or tc.arguments.get("domain") or tc.arguments.get("url") or ""
-                    await log_event("read", f"{TOOL_LABELS.get(tc.name, tc.name)} {target}".strip(), session_id=session_id)
-                chat.add_tool_result(tc.id, json.dumps(result, ensure_ascii=False, default=str)[:TOOL_RESULT_LIMIT])
+                    result = await _run_read_tool(tc["name"], args)
+                    target = args.get("slug") or args.get("domain") or args.get("url") or ""
+                    await log_event("read", f"{TOOL_LABELS.get(tc['name'], tc['name'])} {target}".strip(), session_id=session_id)
+                working.append({"role": "tool", "tool_call_id": tc["id"], "name": tc["name"], "content": json.dumps(result, ensure_ascii=False, default=str)[:TOOL_RESULT_LIMIT]})
     except Exception as e:
-        logger.error(f"Agent chat failed: {e}")
-        yield _sse({"type": "error", "text": "Не удалось получить ответ модели. Попробуйте ещё раз. Если ошибка повторяется — проверьте баланс универсального ключа (Profile → Universal Key)."})
+        logger.error(f"Agent chat failed: {type(e).__name__}: {str(e)[:300]}")
+        yield _sse({"type": "error", "text": LLM_ERROR_TEXT})
         if not parts:
             return
 
@@ -379,7 +415,8 @@ async def agent_state():
     return {
         "version": AGENT_VERSION,
         "mode": "read-only",
-        "model": MODEL[1],
+        "model": MODEL.split("/")[1],
+        "llm_configured": bool(os.environ.get("ANTHROPIC_API_KEY")),
         "seo_data_service": None,
         "competitors": await db.agent_competitors.count_documents({"removed": {"$ne": True}}),
         "pending_plans": await db.agent_plans.count_documents({"status": "pending"}),
@@ -536,11 +573,14 @@ async def generate_report(report_id: str, trigger: str) -> None:
             "robot_view_of_live_site": {"verdict": robot.get("verdict"), "checks": robot.get("checks")} if robot else "адрес живого сайта не указан в настройках агента",
             "competitors": list(collected),
         }
-        chat = LlmChat(api_key=os.environ["EMERGENT_LLM_KEY"], session_id=f"report-{report_id}", system_message=REPORT_PROMPT).with_model(*MODEL)
         content = ""
-        async for ev in chat.stream_message(UserMessage(text="Данные для отчёта (JSON):\n" + json.dumps(data, ensure_ascii=False, default=str)[:90000])):
-            if isinstance(ev, TextDelta):
-                content += ev.content
+        report_messages = [
+            {"role": "system", "content": REPORT_PROMPT},
+            {"role": "user", "content": "Данные для отчёта (JSON):\n" + json.dumps(data, ensure_ascii=False, default=str)[:90000]},
+        ]
+        async for ev in llm_stream(report_messages):
+            if ev[0] == "text":
+                content += ev[1]
         if not content.strip():
             raise RuntimeError("модель вернула пустой ответ")
         emailed = False
