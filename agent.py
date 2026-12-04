@@ -51,10 +51,19 @@ SYSTEM_PROMPT = """Ты — Elite Master AI агент, версия 1.2. Раб
 - После propose_plan коротко объясни план и попроси проверить список действий и ответить «можно» / «поехали». Не дублируй полный текст действий — владелец видит их в карточке плана.
 - Предлагай план, когда владелец просит что-то изменить или когда это прямо следует из его задачи. На простой вопрос отвечай без плана.
 
-РАЗРЕШЁННЫЕ ТИПЫ ДЕЙСТВИЙ (других нет): update_seo, update_block_text, create_post_draft, publish_post. Всё остальное (дизайн, новые страницы, настройки, удаление, внешние сервисы) оформляй как рекомендации владельцу для ручного выполнения.
+РАЗРЕШЁННЫЕ ТИПЫ ДЕЙСТВИЙ (выполняются только после разрешения владельца):
+- контент: update_seo, update_block_text, create_post_draft, publish_post, update_post, create_page, update_page_meta (меню: in_nav, nav_label, order; заголовок), add_block, remove_block, move_block, set_published (показать/скрыть страницу или статью), update_settings (контакты, часы работы, сезонная тема);
+- дизайн и код: set_custom_code (свои CSS и JavaScript поверх публичных страниц — предпочтительный способ менять дизайн, действует сразу и на живом сайте), edit_file и write_file (настоящие файлы кода).
+Правила для кода:
+- Сначала выбирай самый простой способ: контент → set_custom_code → файлы кода. Файлы меняй, только если иначе задачу не решить.
+- Перед edit_file обязательно прочитай файл через read_file и копируй old_str точно. Меняй минимально необходимое.
+- Честно предупреждай: правки файлов действуют только на сервере, где код доступен для записи; на опубликованном сайте Emergent они не применяются и пропадают при следующей публикации. Ошибка в коде может сломать сайт — в плане объясняй риск простыми словами.
+- Файлы, отвечающие за подтверждения, вход и безопасность, защищены — ты их не меняешь. Ключи и пароли ты не читаешь и не меняешь.
+- Удалять что-либо навсегда ты не можешь: только скрыть (set_published) или убрать блок (возвращается откатом).
+- Внешние сервисы и всё платное оформляй как рекомендации владельцу.
 
 ДАННЫЕ И ЧЕСТНОСТЬ:
-- Используй инструменты чтения, прежде чем делать выводы: site_overview, read_page, read_post, site_stats, list_keywords, robot_check, list_competitors, competitor_snapshot, fetch_url.
+- Используй инструменты чтения, прежде чем делать выводы: site_overview, read_page, read_post, read_settings, list_files, read_file, site_stats, list_keywords, robot_check, list_competitors, competitor_snapshot, fetch_url.
 - site_stats показывает нажатия на телефонные номера по страницам (phone_taps) — это намерение позвонить, а не состоявшиеся разговоры. Используй их, чтобы сказать, какие страницы приводят клиентов, а какие нет.
 - Сервис SEO-данных НЕ подключён. У тебя нет реальных позиций в Google, объёмов поиска и обратных ссылок (бэклинков). Не выдумывай цифры, позиции и трафик. «Внешние ссылки» ты видишь только как исходящие ссылки на прочитанных страницах. Если для ответа нужны позиции или бэклинки — прямо скажи, что для этого нужно подключить сервис SEO-данных, и дай лучшее, что можно, из анализа самих страниц.
 - Если список конкурентов пуст — скажи об этом и предложи добавить сайты во вкладке «Конкуренты» или прислать адрес прямо в чат (ты можешь прочитать любой публичный адрес через fetch_url).
@@ -75,6 +84,9 @@ TOOL_DEFS = [
     ("competitor_snapshot", "Прочитать сайт конкурента (главная + несколько внутренних страниц): title, description, заголовки, объём текста, разметка, телефоны, исходящие ссылки.", {"domain": {"type": "string", "description": "домен или адрес сайта"}}),
     ("list_keywords", "Ключевые слова владельца и то, какая страница нашего сайта им соответствует (есть ли слово в title и в тексте). Реальных позиций нет.", {}),
     ("robot_check", "Проверить, что получают поисковые роботы (Googlebot, ChatGPT, Perplexity) по адресу: пустая страница или текст, noindex, canonical, robots.txt, sitemap.", {"url": {"type": "string", "description": "адрес страницы; пусто — живой сайт из настроек"}}),
+    ("read_settings", "Контакты и настройки сайта (телефоны, адрес, часы, тема) и текущие свои стили/скрипты (custom_code).", {}),
+    ("list_files", "Список файлов кода сайта, доступных агенту (backend/, frontend/src/, frontend/public/).", {}),
+    ("read_file", "Прочитать файл кода (до 260 строк за раз). Нужен перед edit_file.", {"path": {"type": "string", "description": "например frontend/src/components/site/Header.js"}, "start_line": {"type": "integer", "description": "с какой строки читать, по умолчанию 1"}}),
     ("fetch_url", "Прочитать одну публичную страницу по адресу и вернуть её SEO-сводку.", {"url": {"type": "string"}}),
 ]
 
@@ -88,7 +100,15 @@ PLAN_TOOL = {
             "update_seo {target: 'page'|'post', slug, lang: 'ua'|'ru', title?, description?}; "
             "update_block_text {page_slug, block_id, path, lang: 'ua'|'ru', value} — block_id и path бери из read_page; "
             "create_post_draft {slug, title:{ua,ru}, excerpt:{ua,ru}, body:{ua,ru} (HTML: p, h2, h3, ul, ol, li, strong, a), seo?:{ua:{title,description}, ru:{...}}}; "
-            "publish_post {slug}."
+            "publish_post {slug}; "
+            "update_post {slug, title?:{ua,ru}, excerpt?:{ua,ru}, body?:{ua,ru}} — можно один язык; "
+            "create_page {slug, title:{ua,ru}, blocks:[{type, ...поля как у существующих блоков из read_page}], seo?:{ua:{title,description},ru:{...}}, in_nav?, nav_label?:{ua,ru}, order?}; "
+            "update_page_meta {slug, title?, nav_label?, in_nav?, order?}; "
+            "add_block {page_slug, block:{type,...}, position?}; remove_block {page_slug, block_id}; move_block {page_slug, block_id, position}; "
+            "set_published {target:'page'|'post', slug, published: true|false}; "
+            "update_settings {fields:{phones?:[...], address?:{ua,ru}, hours?:{ua,ru}, email?, viber?, telegram?, brand?, tagline?, theme_mode?}}; "
+            "set_custom_code {css?, js?} — полный новый текст; "
+            "edit_file {path, old_str, new_str}; write_file {path, content}."
         ),
         "parameters": {
             "type": "object",
@@ -113,7 +133,7 @@ PLAN_TOOL = {
 }
 
 LLM_TOOLS = [
-    {"type": "function", "function": {"name": name, "description": desc, "parameters": {"type": "object", "properties": props, "required": list(props)}}}
+    {"type": "function", "function": {"name": name, "description": desc, "parameters": {"type": "object", "properties": props, "required": [k for k in props if k != "start_line" and name != "robot_check"]}}}
     for name, desc, props in TOOL_DEFS
 ] + [PLAN_TOOL]
 
@@ -127,6 +147,9 @@ TOOL_LABELS = {
     "fetch_url": "Читаю страницу по адресу",
     "list_keywords": "Смотрю ключевые слова",
     "robot_check": "Проверяю, что видят поисковые роботы",
+    "read_settings": "Читаю настройки сайта",
+    "list_files": "Смотрю файлы кода",
+    "read_file": "Читаю файл кода",
     "propose_plan": "Готовлю список действий на подтверждение",
 }
 
@@ -178,6 +201,13 @@ async def _run_read_tool(name: str, args: dict):
         return await tools.keyword_coverage() or {"note": "Список ключевых слов пуст — владелец может добавить их во вкладке «SEO-данные»."}
     if name == "robot_check":
         return await tools.robot_check(args.get("url") or (await tools.get_agent_settings())["site_url"])
+    if name == "read_settings":
+        site = await db.settings.find_one({"_key": "site"}, {"_id": 0}) or {}
+        return {**{k: site.get(k) for k in tools.SETTINGS_FIELDS}, "custom_code": site.get("custom_code") or {"css": "", "js": ""}}
+    if name == "list_files":
+        return tools.list_code_files()
+    if name == "read_file":
+        return tools.read_code_file(args.get("path", ""), args.get("start_line") or 1)
     if name == "fetch_url":
         page = await tools.fetch_url(args.get("url", ""))
         page.pop("_internal_urls", None)
@@ -228,7 +258,10 @@ async def run_plan(plan_id: str, action_ids: Optional[List[str]], source: str) -
     if not plan:
         raise HTTPException(status_code=409, detail="План уже выполнен, отклонён или заменён новым")
     await log_event("plan_approved", f"Владелец разрешил выполнение ({source})", session_id=plan["session_id"], plan_id=plan_id)
-    for action in plan["actions"]:
+    # Code files go last and progress is saved after every action: writing a backend file restarts the server.
+    for action in sorted(plan["actions"], key=lambda a: a["type"] in ("write_file", "edit_file")):
+        if action["status"] != "pending":
+            continue
         if action_ids is not None and action["id"] not in action_ids:
             action["status"] = "skipped"
             continue
@@ -242,6 +275,7 @@ async def run_plan(plan_id: str, action_ids: Optional[List[str]], source: str) -
             action["status"] = "failed"
             action["error"] = str(e)[:300]
             await log_event("action_failed", action["title"], detail=str(e), session_id=plan["session_id"], plan_id=plan_id)
+        await db.agent_plans.update_one({"id": plan_id}, {"$set": {"actions": plan["actions"]}})
     await db.agent_plans.update_one({"id": plan_id}, {"$set": {"actions": plan["actions"], "status": "executed"}})
     plan["status"] = "executed"
     marks = {"done": "выполнено", "failed": "ошибка", "skipped": "пропущено"}
@@ -266,8 +300,34 @@ async def _save_message(session_id: str, role: str, text: str, plan_id: str = ""
     return msg
 
 
-def _sse(payload: dict) -> str:
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+def _sse(payload: dict) -> dict:
+    return payload
+
+
+# A chat turn runs as a background task and the browser polls for its events, so a long
+# answer never depends on one HTTP connection staying open (proxies cut those at ~60s).
+_runs = {}
+
+
+async def _run_chat(run_id: str, session_id: str, text: str) -> None:
+    run = _runs[run_id]
+    try:
+        async for payload in _chat_events(session_id, text):
+            run["events"].append(payload)
+    except Exception as e:
+        logger.error(f"Agent run failed: {type(e).__name__}: {str(e)[:300]}")
+        run["events"].append({"type": "error", "text": getattr(e, "detail", None) or LLM_ERROR_TEXT})
+        await _save_message(session_id, "assistant", "Ответ не получен из-за ошибки — отправьте сообщение ещё раз.")
+    finally:
+        run["done"] = True
+        asyncio.get_running_loop().call_later(900, _runs.pop, run_id, None)
+
+
+def _start_run(session_id: str, text: str) -> str:
+    run_id = str(uuid.uuid4())
+    _runs[run_id] = {"events": [], "done": False}
+    _spawn(_run_chat(run_id, session_id, text))
+    return run_id
 
 
 LLM_ERROR_TEXT = "Не удалось получить ответ модели. Попробуйте ещё раз. Если ошибка повторяется — проверьте ключ ANTHROPIC_API_KEY и баланс в аккаунте Anthropic."
@@ -283,7 +343,7 @@ async def llm_stream(messages: List[dict], llm_tools: Optional[List[dict]] = Non
         model=MODEL,
         api_key=os.environ["ANTHROPIC_API_KEY"],
         messages=messages,
-        max_tokens=8000,
+        max_tokens=16000,
         stream=True,
         **kwargs,
     )
@@ -393,6 +453,7 @@ async def _chat_events(session_id: str, text: str):
         logger.error(f"Agent chat failed: {type(e).__name__}: {str(e)[:300]}")
         yield _sse({"type": "error", "text": LLM_ERROR_TEXT})
         if not parts:
+            await _save_message(session_id, "assistant", "Ответ не получен из-за ошибки модели — отправьте сообщение ещё раз.")
             return
 
     reply = "\n\n".join(parts).strip()
@@ -401,10 +462,35 @@ async def _chat_events(session_id: str, text: str):
     yield _sse({"type": "done"})
 
 
+@agent_router.post("/chat/start")
+async def agent_chat_start(payload: ChatReq):
+    return {"run_id": _start_run(payload.session_id, payload.text.strip())}
+
+
+@agent_router.get("/runs/{run_id}")
+async def agent_run(run_id: str, after: int = 0):
+    run = _runs.get(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Запрос не найден — обновите диалог")
+    events = run["events"][max(after, 0):]
+    return {"events": events, "next": max(after, 0) + len(events), "done": run["done"] and max(after, 0) + len(events) >= len(run["events"])}
+
+
+async def _tail_run(run_id: str):
+    run, sent = _runs[run_id], 0
+    while True:
+        while sent < len(run["events"]):
+            yield f"data: {json.dumps(run['events'][sent], ensure_ascii=False)}\n\n"
+            sent += 1
+        if run["done"]:
+            return
+        await asyncio.sleep(0.2)
+
+
 @agent_router.post("/chat")
 async def agent_chat(payload: ChatReq):
     return StreamingResponse(
-        _chat_events(payload.session_id, payload.text.strip()),
+        _tail_run(_start_run(payload.session_id, payload.text.strip())),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

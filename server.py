@@ -373,6 +373,8 @@ async def startup():
     await db.call_clicks.create_index("at")
     await db.agent_messages.create_index([("session_id", 1), ("at", 1)])
     # A report cut off by a restart would otherwise stay "running" forever and block new ones.
+    # A plan interrupted by a restart (e.g. after a code file was written) is closed as executed.
+    await db.agent_plans.update_many({"status": "executing"}, {"$set": {"status": "executed"}})
     await db.agent_reports.update_many(
         {"status": "running"},
         {"$set": {"status": "failed", "error": "Прервано перезапуском сервера — сформируйте отчёт ещё раз"}},

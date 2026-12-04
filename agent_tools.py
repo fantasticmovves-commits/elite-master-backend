@@ -348,6 +348,9 @@ async def describe_action(action: dict) -> dict:
     kind, p = action.get("type"), action.get("params") or {}
     if kind not in ACTION_TYPES:
         raise ValueError(f"Неизвестный тип действия: {kind}")
+    if kind in FULL_EDIT_TYPES:
+        info = await _plan_full_edit(action)
+        return {k: info[k] for k in ("title", "before", "after")}
     if kind == "update_seo":
         if p.get("lang") not in LANGS:
             raise ValueError("lang должен быть ua или ru")
@@ -406,6 +409,8 @@ async def describe_action(action: dict) -> dict:
 
 async def apply_action(action: dict) -> dict:
     """Apply one approved action. Returns the undo record. Call ONLY after explicit human approval."""
+    if action.get("type") in FULL_EDIT_TYPES:
+        return await _apply_full_edit(action)
     await describe_action(action)
     kind, p = action["type"], action["params"]
     stamp = now_iso()
@@ -450,7 +455,9 @@ async def apply_action(action: dict) -> dict:
 
 async def revert_action(undo: dict) -> None:
     kind, stamp = undo["kind"], now_iso()
-    if kind == "update_seo":
+    if kind in ("restore", "restore_settings", "file"):
+        await _revert_full_edit(undo)
+    elif kind == "update_seo":
         await db[undo["collection"]].update_one({"id": undo["doc_id"]}, {"$set": {"seo": undo["seo"], "updated_at": stamp}})
     elif kind == "update_block_text":
         page = await db.pages.find_one({"id": undo["doc_id"]})
@@ -739,3 +746,314 @@ async def _get_with_ua(client: httpx.AsyncClient, url: str, ua: str) -> httpx.Re
             continue
         return resp
     raise ValueError("слишком много перенаправлений")
+
+
+# ---------------------------------------------------------------- full-edit actions (approval-gated)
+
+import os
+from pathlib import Path
+
+from admin_routes import SLUG_RE
+
+APP_ROOT = Path(__file__).resolve().parent.parent
+CODE_ROOTS = ("backend", "frontend/src", "frontend/public")
+CODE_EXT = {".py", ".js", ".jsx", ".css", ".html", ".json", ".txt", ".md", ".svg", ".xml", ".yml"}
+# The approval gate, login and security monitor must not be editable by the agent itself.
+PROTECTED_FILES = {"backend/agent.py", "backend/agent_tools.py", "backend/agent_extras.py", "backend/authlib.py", "backend/security.py", "backend/database.py"}
+MAX_CODE_SIZE = 200_000
+BLOCK_TYPES = {"hero", "marquee", "services", "stats", "steps", "imageText", "reviews", "faq", "form", "text", "list", "links", "discount", "contacts", "map", "reviewForm"}
+SETTINGS_FIELDS = {"brand": dict, "tagline": dict, "phones": list, "email": str, "support_email": str, "address": dict, "hours": dict, "viber": str, "telegram": str, "theme_mode": str}
+THEME_MODES = {"auto", "spring", "summer", "autumn", "winter"}
+
+ACTION_TYPES.update({
+    "create_page": "Новая страница",
+    "update_page_meta": "Меню и заголовок страницы",
+    "add_block": "Новый блок",
+    "remove_block": "Убрать блок",
+    "move_block": "Переставить блок",
+    "update_post": "Правка статьи",
+    "set_published": "Показать / скрыть",
+    "update_settings": "Контакты и настройки",
+    "set_custom_code": "Свои стили и скрипты",
+    "write_file": "Файл кода",
+    "edit_file": "Правка кода",
+})
+FULL_EDIT_TYPES = set(ACTION_TYPES) - {"update_seo", "update_block_text", "create_post_draft", "publish_post"}
+
+
+def _clean_tree(node):
+    if isinstance(node, str):
+        return clean_html(node)
+    if isinstance(node, list):
+        return [_clean_tree(v) for v in node][:60]
+    if isinstance(node, dict):
+        return {str(k)[:40]: _clean_tree(v) for k, v in node.items()}
+    return node if isinstance(node, (int, float, bool)) or node is None else str(node)
+
+
+def _new_block(raw) -> dict:
+    if not isinstance(raw, dict) or raw.get("type") not in BLOCK_TYPES:
+        raise ValueError(f"Тип блока должен быть одним из: {', '.join(sorted(BLOCK_TYPES))}")
+    block = _clean_tree({k: v for k, v in raw.items() if k != "id"})
+    block["id"] = str(uuid.uuid4())
+    return block
+
+
+def _bilingual(value, name: str, required: bool = True) -> dict:
+    value = value or {}
+    if not isinstance(value, dict) or (required and not all(str(value.get(k, "")).strip() for k in LANGS)):
+        raise ValueError(f"{name}: нужны значения на обоих языках (ua и ru)")
+    return {k: str(value.get(k, "")).strip()[:300] for k in LANGS}
+
+
+def code_path(raw: str, must_exist: bool = False) -> Path:
+    rel = str(raw or "").strip().lstrip("/")
+    if rel.startswith("app/"):
+        rel = rel[4:]
+    path = (APP_ROOT / rel).resolve()
+    rel = path.relative_to(APP_ROOT).as_posix() if path.is_relative_to(APP_ROOT) else ""
+    parts = rel.split("/")
+    if not rel or not any(rel.startswith(root + "/") for root in CODE_ROOTS):
+        raise ValueError("Доступны только файлы в backend/, frontend/src/ и frontend/public/")
+    if any(p.startswith(".") or p in ("node_modules", "__pycache__", "tests") for p in parts) or path.suffix not in CODE_EXT:
+        raise ValueError("Этот файл недоступен агенту")
+    if rel in PROTECTED_FILES:
+        raise ValueError("Этот файл защищён: он отвечает за подтверждения, вход или безопасность, агент его не меняет")
+    if must_exist and not path.is_file():
+        raise ValueError(f"Файл {rel} не найден")
+    return path
+
+
+def list_code_files(directory: str = "") -> dict:
+    base = (APP_ROOT / str(directory or "").strip().lstrip("/")).resolve()
+    files = []
+    for root in CODE_ROOTS:
+        for path in sorted((APP_ROOT / root).rglob("*")):
+            if not path.is_file() or not path.is_relative_to(base):
+                continue
+            try:
+                code_path(path.relative_to(APP_ROOT).as_posix())
+            except ValueError:
+                continue
+            files.append({"path": path.relative_to(APP_ROOT).as_posix(), "bytes": path.stat().st_size})
+    return {"files": files[:400], "protected": sorted(PROTECTED_FILES), "note": "Изменения файлов действуют только там, где сервер это позволяет, и только после разрешения владельца."}
+
+
+def read_code_file(raw: str, start_line: int = 1) -> dict:
+    try:
+        path = code_path(raw, must_exist=True)
+    except ValueError as e:
+        return {"error": str(e)}
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    start = max(int(start_line or 1), 1)
+    chunk = lines[start - 1:start + 259]
+    return {"path": path.relative_to(APP_ROOT).as_posix(), "total_lines": len(lines), "from_line": start, "to_line": start + len(chunk) - 1, "content": "\n".join(chunk)}
+
+
+def _check_code(path: Path, content: str) -> None:
+    if len(content.encode()) > MAX_CODE_SIZE:
+        raise ValueError("Файл слишком большой")
+    if path.suffix == ".py":
+        try:
+            compile(content, str(path), "exec")
+        except SyntaxError as e:
+            raise ValueError(f"Синтаксическая ошибка Python в строке {e.lineno}: {e.msg}")
+    if path.suffix == ".json":
+        try:
+            json.loads(content)
+        except ValueError as e:
+            raise ValueError(f"Некорректный JSON: {e}")
+    if not os.access(path.parent if path.parent.exists() else APP_ROOT, os.W_OK):
+        raise ValueError("На этом сервере файлы кода доступны только для чтения")
+
+
+def _preview(text: str, limit: int = 6000) -> str:
+    return text if len(text) <= limit else text[:limit] + f"\n… (ещё {len(text) - limit} символов)"
+
+
+async def _page(slug):
+    page = await db.pages.find_one({"slug": (str(slug or "")).strip("/") or "home"})
+    if not page:
+        raise ValueError(f"Страница {slug} не найдена")
+    return page
+
+
+def _position(p: dict, count: int) -> int:
+    pos = p.get("position")
+    return count if pos is None else max(0, min(int(pos), count))
+
+
+async def _plan_full_edit(action: dict) -> dict:
+    """Validate a full-edit action and compute its effect WITHOUT applying it.
+
+    Returns {title, before, after, write} where write is the pending change used by apply.
+    """
+    kind, p = action["type"], action.get("params") or {}
+    if kind == "create_page":
+        slug = str(p.get("slug", "")).strip("/").lower()
+        if not SLUG_RE.match(slug) or slug.startswith(("admin", "api", "blog")):
+            raise ValueError("Некорректный адрес страницы (латиница, цифры, дефис, /)")
+        if await db.pages.find_one({"slug": slug}):
+            raise ValueError(f"Страница /{slug} уже существует")
+        blocks = [_new_block(b) for b in (p.get("blocks") or [])[:30]]
+        if not blocks:
+            raise ValueError("У новой страницы должен быть хотя бы один блок")
+        seo = {k: {kk: str(vv)[:400] for kk, vv in ((p.get("seo") or {}).get(k) or {}).items() if kk in ("title", "description")} for k in LANGS}
+        doc = {
+            "id": str(uuid.uuid4()), "slug": slug, "title": _bilingual(p.get("title"), "title"),
+            "navLabel": _bilingual(p.get("nav_label"), "nav_label", required=False), "inNav": bool(p.get("in_nav", False)),
+            "order": int(p.get("order", 100)), "published": True, "seo": seo, "blocks": blocks, "created_by": "ai-agent",
+        }
+        return {"title": f"Создать страницу /{slug}", "before": None,
+                "after": {"заголовок": doc["title"]["ua"], "блоки": ", ".join(b["type"] for b in blocks), "в меню": "да" if doc["inNav"] else "нет"},
+                "write": {"op": "insert_page", "doc": doc}}
+    if kind == "update_page_meta":
+        page = await _page(p.get("slug"))
+        new = {}
+        if p.get("title") is not None:
+            new["title"] = _bilingual(p["title"], "title")
+        if p.get("nav_label") is not None:
+            new["navLabel"] = _bilingual(p["nav_label"], "nav_label")
+        if p.get("in_nav") is not None:
+            new["inNav"] = bool(p["in_nav"])
+        if p.get("order") is not None:
+            new["order"] = int(p["order"])
+        if not new:
+            raise ValueError("Нечего менять: укажи title, nav_label, in_nav или order")
+        return {"title": f"Меню / заголовок — страница /{page['slug']}", "before": {k: page.get(k) for k in new}, "after": new,
+                "write": {"op": "set", "collection": "pages", "doc_id": page["id"], "fields": new}}
+    if kind in ("add_block", "remove_block", "move_block"):
+        page = await _page(p.get("page_slug"))
+        blocks = list(page.get("blocks", []))
+        order_before = ", ".join(b.get("type", "?") for b in blocks)
+        if kind == "add_block":
+            block = _new_block(p.get("block"))
+            blocks.insert(_position(p, len(blocks)), block)
+            title = f"Добавить блок «{block['type']}» на страницу /{page['slug']}"
+            after = {"порядок блоков": ", ".join(b.get("type", "?") for b in blocks), "новый блок": {path: v["ua"] for path, v in list(_lang_fields(block))[:8]}}
+        else:
+            idx = next((i for i, b in enumerate(blocks) if b.get("id") == p.get("block_id")), None)
+            if idx is None:
+                raise ValueError("Блок не найден — сначала прочитай страницу")
+            block = blocks.pop(idx)
+            if kind == "move_block":
+                blocks.insert(_position(p, len(blocks)), block)
+                title = f"Переставить блок «{block.get('type')}» на странице /{page['slug']}"
+            else:
+                title = f"Убрать блок «{block.get('type')}» со страницы /{page['slug']} (можно вернуть откатом)"
+            after = {"порядок блоков": ", ".join(b.get("type", "?") for b in blocks)}
+        return {"title": title, "before": {"порядок блоков": order_before}, "after": after,
+                "write": {"op": "set", "collection": "pages", "doc_id": page["id"], "fields": {"blocks": blocks}}}
+    if kind == "update_post":
+        post = await db.posts.find_one({"slug": str(p.get("slug", "")).strip("/")})
+        if not post:
+            raise ValueError(f"Статья {p.get('slug')} не найдена")
+        new, before, after = {}, {}, {}
+        for field in ("title", "excerpt", "body"):
+            value = p.get(field)
+            if not isinstance(value, dict):
+                continue
+            merged = dict(post.get(field) or {})
+            for lang in LANGS:
+                if str(value.get(lang, "")).strip():
+                    merged[lang] = clean_html(str(value[lang])) if field == "body" else str(value[lang]).strip()[:600]
+                    before[f"{field}.{lang}"] = _preview((post.get(field) or {}).get(lang, ""), 1500)
+                    after[f"{field}.{lang}"] = _preview(merged[lang], 1500)
+            new[field] = merged
+        if not after:
+            raise ValueError("Нечего менять: укажи title, excerpt или body с ключами ua / ru")
+        return {"title": f"Правка статьи /blog/{post['slug']}", "before": before, "after": after,
+                "write": {"op": "set", "collection": "posts", "doc_id": post["id"], "fields": new}}
+    if kind == "set_published":
+        coll, doc = await _target(p.get("target"), p.get("slug"))
+        if not doc:
+            raise ValueError(f"Не найдено: {p.get('target')} {p.get('slug')}")
+        if doc["slug"] == "home" and not p.get("published"):
+            raise ValueError("Главную страницу скрыть нельзя")
+        state = bool(p.get("published"))
+        words = {True: "опубликована", False: "скрыта"}
+        return {"title": f"{'Показать' if state else 'Скрыть'} {'статью /blog/' if coll.name == 'posts' else 'страницу /'}{doc['slug']}",
+                "before": words[bool(doc.get("published", True))], "after": words[state],
+                "write": {"op": "set", "collection": coll.name, "doc_id": doc["id"], "fields": {"published": state}}}
+    if kind == "update_settings":
+        fields = p.get("fields") or {}
+        new = {}
+        for key, value in fields.items():
+            if key not in SETTINGS_FIELDS or not isinstance(value, SETTINGS_FIELDS[key]):
+                raise ValueError(f"Настройку «{key}» агент менять не может. Доступны: {', '.join(SETTINGS_FIELDS)}")
+            if key == "theme_mode" and value not in THEME_MODES:
+                raise ValueError(f"theme_mode: {', '.join(sorted(THEME_MODES))}")
+            new[key] = _bilingual(value, key) if isinstance(value, dict) else ([str(v)[:40] for v in value][:6] if isinstance(value, list) else str(value)[:120])
+        if not new:
+            raise ValueError("Не указано ни одной настройки")
+        current = await db.settings.find_one({"_key": "site"}) or {}
+        return {"title": "Контакты и настройки сайта: " + ", ".join(new), "before": {k: current.get(k) for k in new}, "after": new,
+                "write": {"op": "settings", "fields": new}}
+    if kind == "set_custom_code":
+        current = ((await db.settings.find_one({"_key": "site"})) or {}).get("custom_code") or {}
+        new = dict(current)
+        for key in ("css", "js"):
+            if p.get(key) is not None:
+                new[key] = str(p[key])[:60000]
+        if new == current:
+            raise ValueError("Укажи css и/или js (полный новый текст; пустая строка — убрать)")
+        return {"title": "Свои стили и скрипты поверх сайта (действуют на публичных страницах)",
+                "before": {k: _preview(current.get(k, ""), 3000) for k in ("css", "js") if p.get(k) is not None},
+                "after": {k: _preview(new.get(k, ""), 6000) for k in ("css", "js") if p.get(k) is not None},
+                "write": {"op": "settings", "fields": {"custom_code": new}}}
+    # write_file / edit_file
+    path = code_path(p.get("path"), must_exist=(kind == "edit_file"))
+    rel = path.relative_to(APP_ROOT).as_posix()
+    old = path.read_text(encoding="utf-8") if path.is_file() else None
+    if kind == "write_file":
+        content = str(p.get("content", ""))
+        if not content.strip():
+            raise ValueError("Пустое содержимое файла")
+        before, after = (_preview(old, 3000) if old is not None else None), _preview(content)
+    else:
+        old_str, new_str = str(p.get("old_str", "")), str(p.get("new_str", ""))
+        if not old_str or old.count(old_str) != 1:
+            raise ValueError("old_str должен встречаться в файле ровно один раз — прочитай файл и скопируй фрагмент точно")
+        content = old.replace(old_str, new_str, 1)
+        before, after = _preview(old_str), _preview(new_str)
+    if content == old:
+        raise ValueError("Файл не меняется")
+    _check_code(path, content)
+    return {"title": f"{'Изменить' if old is not None else 'Создать'} файл кода {rel}", "before": before, "after": after,
+            "write": {"op": "file", "path": rel, "content": content, "old": old}}
+
+
+async def _apply_full_edit(action: dict) -> dict:
+    write = (await _plan_full_edit(action))["write"]
+    stamp = now_iso()
+    if write["op"] == "insert_page":
+        doc = {**write["doc"], "created_at": stamp, "updated_at": stamp}
+        await db.pages.insert_one(doc)
+        return {"kind": "restore", "collection": "pages", "doc_id": doc["id"], "fields": {"published": False}}
+    if write["op"] == "set":
+        coll = db[write["collection"]]
+        current = await coll.find_one({"id": write["doc_id"]})
+        await coll.update_one({"id": write["doc_id"]}, {"$set": {**write["fields"], "updated_at": stamp}})
+        return {"kind": "restore", "collection": write["collection"], "doc_id": write["doc_id"], "fields": {k: current.get(k) for k in write["fields"]}}
+    if write["op"] == "settings":
+        current = await db.settings.find_one({"_key": "site"}) or {}
+        await db.settings.update_one({"_key": "site"}, {"$set": {**write["fields"], "updated_at": stamp}}, upsert=True)
+        return {"kind": "restore_settings", "fields": {k: current.get(k) for k in write["fields"]}}
+    path = APP_ROOT / write["path"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(write["content"], encoding="utf-8")
+    return {"kind": "file", "path": write["path"], "content": write["old"]}
+
+
+async def _revert_full_edit(undo: dict) -> None:
+    stamp = now_iso()
+    if undo["kind"] == "restore":
+        await db[undo["collection"]].update_one({"id": undo["doc_id"]}, {"$set": {**undo["fields"], "updated_at": stamp}})
+    elif undo["kind"] == "restore_settings":
+        await db.settings.update_one({"_key": "site"}, {"$set": {**undo["fields"], "updated_at": stamp}})
+    elif undo["kind"] == "file":
+        path = code_path(undo["path"])
+        if undo["content"] is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(undo["content"], encoding="utf-8")
