@@ -28,16 +28,16 @@ filelock==4.2.4
 flake8==7.4.1
 frozenlist==1.8.0
 fsspec==2026.9.0
-google-ai-generativelanguage==0.6.15
-google-api-core==2.33.0
+google-ai-generativelanguage
+google-api-core
 google-api-python-client==2.201.0
 google-auth==2.62.0
 google-auth-httplib2==0.4.4
 google-genai==2.33.0
-google-generativeai==0.8.6
+google-generativeai
 googleapis-common-protos==1.75.0
-grpcio>=1.70.0,<1.80.0
-grpcio-status>=1.70.0,<1.80.0
+grpcio
+grpcio-status
 h11==0.16.0
 hf-xet==1.7.0
 httpcore==1.0.9
@@ -57,7 +57,7 @@ jq==1.13.0
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 librt==0.16.0
-litellm @ https://customer-assets.emergentagent.com/internal-asset/library/litellm-1.80.0-py3-none-any.whl#sha256=adf398c513273de9341f61822296c6b2145f7f2dc4a69daf3ac04829f5bde3f8
+litellm
 markdown-it-py==4.2.0
 MarkupSafe==3.0.4
 mccabe==0.7.0
@@ -78,7 +78,7 @@ platformdirs==4.13.5
 pluggy==1.7.0
 propcache==0.5.4
 proto-plus==1.28.2
-protobuf>=5.26.0,<6.0.0
+protobuf
 pyasn1==0.6.4
 pyasn1_modules==0.4.2
 pycodestyle==2.15.0
