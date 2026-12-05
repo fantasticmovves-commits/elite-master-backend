@@ -501,7 +501,7 @@ async def agent_state():
     return {
         "version": AGENT_VERSION,
         "mode": "read-only",
-        "model": MODEL.split("/")[1],
+        "model": MODEL.split("/")[-1],
         "llm_configured": bool(os.environ.get("ANTHROPIC_API_KEY")),
         "seo_data_service": None,
         "competitors": await db.agent_competitors.count_documents({"removed": {"$ne": True}}),
