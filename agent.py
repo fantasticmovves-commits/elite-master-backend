@@ -27,7 +27,7 @@ from emailer import send_email
 logger = logging.getLogger(__name__)
 
 AGENT_VERSION = "1.2"
-MODEL = "anthropic/claude-sonnet-5-5"
+MODEL = "claude-sonnet-5-5"
 MAX_TOOL_ROUNDS = 8
 TOOL_RESULT_LIMIT = 14000
 
